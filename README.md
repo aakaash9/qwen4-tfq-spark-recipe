@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B TFQ on one DGX Spark
 
-Serve **Qwen4-35B-A3B TFQ Balanced or Ultra** with native TensorFold CUDA on
-one standalone 128 GB NVIDIA DGX Spark. The recipe serves one session on
+Serve Qwen4-35B-A3B TFQ Balanced or Ultra, or Cyber-Frost-35B TFP6 Ultra,
+with native TensorFold CUDA on one standalone 128 GB NVIDIA DGX Spark.
+The recipe serves one session on
 port **8888** with a configured context of **1,048,576 tokens** shared by
 prompt and response.
 
@@ -25,29 +26,31 @@ Once the binary and a complete snapshot are in place, start the server.
 ./start.sh
 ```
 
-The launcher tries Balanced first, then Ultra. To choose explicitly, run
-`./start.sh balanced` or `./start.sh ultra`. The server runs in the foreground.
-Press Ctrl+C in that terminal to stop it or switch models.
+The default launcher tries TFP5 Balanced first, then TFP5 Ultra. Choose
+explicitly with `./start.sh balanced`, `./start.sh ultra`, or
+`./start.sh --tfp6` for Cyber-Frost Ultra. The server runs in the
+foreground. Press Ctrl+C in that terminal to stop it or switch models.
 
 ## Choose a model
 
-| Profile | Routed experts | Download size | API model ID |
-| --- | ---: | ---: | --- |
-| [Balanced](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Balanced) | 3.5 bits/weight | 43.04 GB | `Qwen4-35B-A3B-TFQ-Balanced` |
-| [Ultra](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Ultra) | 4.5 bits/weight | 47.07 GB | `Qwen4-35B-A3B-TFQ-Ultra` |
+| Profile | Format | Routed experts | Disk size | API model ID |
+| --- | --- | ---: | ---: | --- |
+| [Balanced](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Balanced) | TFP5 | 3.5 bits/weight | 43.04 GB | `Qwen4-35B-A3B-TFQ-Balanced` |
+| [Ultra](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Ultra) | TFP5 | 4.5 bits/weight | 47.07 GB | `Qwen4-35B-A3B-TFQ-Ultra` |
+| Cyber-Frost Ultra | TFP6 | 4.5 bits/weight | 67.36 GB | `Cyber-Frost-35B-TFQ6-Ultra-4.50bpw` |
 
-Balanced saves about 4 GB of disk space. Ultra uses an extra bit per routed
-expert weight. Both quantize all 40 routed expert layers directly from
-Qwen's BF16 checkpoint and include 20.48 GB of FP8 n-gram tables. Keep those
-eight table files in the snapshot. TensorFold reads the needed rows on
-demand from those files in the cache, which can live on an SSD.
+Balanced and Ultra use Qwen's BF16 checkpoint and include 20.48 GB of
+FP8 n-gram tables. Cyber-Frost Ultra uses the Cyber-Frost BF16 checkpoint,
+packs the shared experts at 6 bits, and keeps 40.96 GB of BF16 n-gram
+tables. TensorFold reads the needed n-gram rows from the cached files.
 [Original Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+· [Cyber-Frost BF16 checkpoint](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B)
 
 ## Unified memory on DGX Spark
 
-Estimated TensorFold allocation budget for **one session at 1,048,576
-tokens**, in GiB. The estimates use the checkpoint tensor sizes and the
-pinned CUDA runtime's allocation plan.
+Estimated TensorFold allocation budget for the two TFP5 profiles with
+**one session at 1,048,576 tokens**, in GiB. The estimates use the checkpoint
+tensor sizes and the pinned CUDA runtime's allocation plan.
 
 | Profile | Text weights | BF16 KV and attention index | Recurrent state and working buffers | Engine total | With up to 8 GiB prompt cache |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -76,7 +79,7 @@ and `ss` from `iproute2`. The source build also needs Zig **0.17.0** and the
 CUDA 13 toolkit. Install the Hugging Face CLI if you need to fetch a
 checkpoint. [Hugging Face CLI installation](https://huggingface.co/docs/huggingface_hub/guides/cli)
 
-### 1. Set up TensorFold
+### TFP5 runtime
 
 If you already have a Qwen4 TFQ-capable CUDA build, set
 `export TENSORFOLD_BIN=/path/to/tensorfold-native`. To build the GB10
@@ -101,7 +104,7 @@ required tool calls need the matching TensorFold grammar library in
 `lib/` beside the recipe's `bin/`.
 [TensorFold build runbook](https://github.com/ashhart/TensorFold/blob/724fab26cedac9150d67d001aa1eefbce6843ca5/RUNBOOK.md#build-a-server-for-one-gpu)
 
-### 2. Cache the checkpoint
+### TFP5 checkpoints
 
 Run the corresponding download command only if the profile you want is
 missing or incomplete in the cache.
@@ -121,10 +124,48 @@ cached `main` revision of the chosen quant first and can fall back to another
 complete revision. Use `./start.sh balanced --resolve` or
 `./start.sh ultra --resolve` to check a specific profile before starting it.
 
+### Cyber-Frost TFP6 runtime
+
+`./start.sh --tfp6` selects the complete local
+`aakaashj/Cyber-Frost-35B-TFQ6-Ultra-4.50bpw` cache snapshot. Use
+`./start.sh --tfp6 --resolve` to check the snapshot before startup.
+
+If you already have a compatible CUDA build with the Qwen4 Ultra tokenizer
+bundle, set `TENSORFOLD_TFP6_BIN` to its executable. Otherwise, build the
+tested upstream review revision and install it into `bin/` from the
+recipe directory. [TFP6 CUDA review](https://github.com/ashhart/TensorFold/pull/6354)
+
+```sh
+tf_src=$(mktemp -d)
+git -C "$tf_src" init -q
+git -C "$tf_src" fetch --depth 1 https://github.com/ashhart/TensorFold.git \
+  4b2fe9f66a10d254e9126d9fb657f884efa71da2
+git -C "$tf_src" checkout --detach FETCH_HEAD
+(cd "$tf_src" && zig build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc)
+install -D -m 0755 "$tf_src/zig-out/native/bin/tensorfold-native" bin/tensorfold-native-tfp6
+```
+
+The pinned runtime looks for the Qwen4 tokenizer bundle under
+`share/tensorfold/tokenizers/qwen4-ultra/` next to `bin/`. Reuse the
+checksum-matched `tokenizer.json` and `chat_template.jinja` if you already
+have them. This asset-only command fetches those two files into the
+Hugging Face cache when needed.
+
+```sh
+snapshot=$(hf download aakaashj/Qwen4-35B-A3B-TFQ-Ultra \
+  tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja \
+  --revision 4671d4bc01d8e734cea07942a40304162449a367 --quiet)
+assets=share/tensorfold/tokenizers/qwen4-ultra
+mkdir -p "$assets"
+ln -sfn "$snapshot/tokenizer-compat/tokenizer.json" "$assets/tokenizer.json"
+ln -sfn "$snapshot/tokenizer-compat/chat_template.jinja" "$assets/chat_template.jinja"
+./start.sh --tfp6
+```
+
 ## Check the API and chat
 
 From a second terminal on the Spark, check the live model and send a test
-request. For Ultra, use its model ID from the table above.
+request. Use the model ID from the table above for the profile you're running.
 
 ```sh
 curl -fsS http://127.0.0.1:8888/health
@@ -140,9 +181,9 @@ curl -fsS http://127.0.0.1:8888/v1/chat/completions \
   }'
 ```
 
-For interactive chat from the recipe directory, run `./play.sh`. It uses an
-existing Balanced or Ultra server on port 8888. If the port is free, it
-starts a server for the chat and stops that server when you exit.
+For interactive chat from the recipe directory, run `./play.sh` or
+`./play.sh --tfp6`. It connects to a matching server on port 8888. If the
+port is free, it starts a server for the chat and stops it when you exit.
 
 The default OpenAI-compatible base URL for clients on your network is
 `http://<spark-address>:8888/v1`. For access from the Spark only, launch with
@@ -159,3 +200,10 @@ The CUDA PR separately records Ultra generation on one GB10, including an
 context window. The M5 Max implementation is documented in the separate
 Metal PR. [CUDA validation](https://github.com/ashhart/TensorFold/pull/6286)
 · [Metal validation](https://github.com/ashhart/TensorFold/pull/6287)
+
+
+Cyber-Frost TFP6 Ultra passed health, model discovery, text completion,
+and repeated chat on one GB10 with the pinned TFP6 CUDA stack, one session,
+and a configured 1,048,576-token context. The test reused the runtime's
+checksum-matched Qwen4 tokenizer assets and used short prompts.
+[TFP6 test build source](https://github.com/ashhart/TensorFold/tree/4b2fe9f66a10d254e9126d9fb657f884efa71da2)

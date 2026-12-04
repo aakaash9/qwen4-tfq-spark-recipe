@@ -9,12 +9,17 @@ from pathlib import Path
 MODEL_NAMES = {
     "balanced": "Qwen4-35B-A3B-TFQ-Balanced",
     "ultra": "Qwen4-35B-A3B-TFQ-Ultra",
+    "tfp6": "Cyber-Frost-35B-TFQ6-Ultra-4.50bpw",
 }
-REQUIRED = (
+TFP5_REQUIRED = (
     "config.json", "tokenizer.json", "tokenizer-compat/chat_template.jinja",
     "pw_v5_tables.bin",
     *(f"moe_L{layer:02d}.tffp5" for layer in range(40)),
     *(f"ngram-fp8-{shard:02d}.safetensors" for shard in range(1, 9)),
+)
+TFP6_REQUIRED = (
+    "config.json", "tiktoken.model", "tokenizer_config.json",
+    *(f"moe_L{layer:02d}.tffp6" for layer in range(40)),
 )
 
 
@@ -22,8 +27,8 @@ def readable(path):
     return path.is_file() and os.access(path, os.R_OK)
 
 
-def complete(snapshot):
-    if not all(readable(snapshot / name) for name in REQUIRED):
+def complete(snapshot, required):
+    if not all(readable(snapshot / name) for name in required):
         return False
     try:
         index = json.loads((snapshot / "model.safetensors.index.json").read_text())
@@ -60,10 +65,11 @@ def snapshots(repo):
 def main(hub, profile):
     profiles = ("balanced", "ultra") if profile == "auto" else (profile,)
     names = [MODEL_NAMES[choice] for choice in profiles]
-    for model in names:
+    for choice, model in zip(profiles, names):
         repo = hub / f"models--aakaashj--{model}"
+        required = TFP6_REQUIRED if choice == "tfp6" else TFP5_REQUIRED
         for snapshot in snapshots(repo):
-            if complete(snapshot):
+            if complete(snapshot, required):
                 print(snapshot)
                 return 0
     requested = " or ".join(f"aakaashj/{name}" for name in names)

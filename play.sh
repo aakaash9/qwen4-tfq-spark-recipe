@@ -4,10 +4,14 @@ set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/recipe.sh"
 profile=${TENSORFOLD_MODEL:-auto}
-case "${1:-}" in auto|balanced|ultra) profile=$1; shift ;; esac
+case "${1:-}" in
+    auto|balanced|ultra|tfp6) profile=$1; shift ;;
+    --tfp6) profile=tfp6; shift ;;
+esac
 require_profile "$profile"
-require_binary
-case "${1:-}" in -h|--help) exec "$binary" chat --help ;; esac
+case "${1:-}" in
+    -h|--help) require_binary "$profile"; exec "$binary" chat --help ;;
+esac
 
 healthy_model() {
     curl --noproxy '*' -fsS --max-time 2 "$url/health" 2>/dev/null |
@@ -25,6 +29,7 @@ print(model)
 if running=$(healthy_model); then
     if variant=$(model_profile "$running"); then
         if [ "$profile" = auto ] || [ "$profile" = "$variant" ]; then
+            require_binary "$variant"
             exec "$binary" chat "$running" --url "$url" "$@"
         fi
     fi
@@ -38,6 +43,7 @@ fi
 
 resolve_model "$profile"
 variant=$(model_profile "$model")
+require_binary "$variant"
 log=$(mktemp "${TMPDIR:-/tmp}/qwen4-tfq-chat.XXXXXXXX")
 "$here/start.sh" "$variant" >"$log" 2>&1 &
 server=$!

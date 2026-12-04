@@ -2,19 +2,34 @@
 # Shared model selection and runtime paths for the two launchers.
 
 hub=${HF_HUB_CACHE:-${HF_HOME:-"${XDG_CACHE_HOME:-"$HOME/.cache"}/huggingface"}/hub}
-binary=${TENSORFOLD_BIN:-"$here/bin/tensorfold-native"}
 url=http://127.0.0.1:8888
 
 require_profile() {
     case "$1" in
-        auto|balanced|ultra) ;;
-        *) printf 'Choose auto, balanced, or ultra for TENSORFOLD_MODEL.\n' >&2; exit 2 ;;
+        auto|balanced|ultra|tfp6) ;;
+        *) printf 'Choose auto, balanced, ultra, or tfp6 for TENSORFOLD_MODEL.\n' >&2; exit 2 ;;
     esac
 }
 
 require_binary() {
+    case "$1" in
+        tfp6) binary=${TENSORFOLD_TFP6_BIN:-${TENSORFOLD_BIN:-"$here/bin/tensorfold-native-tfp6"}} ;;
+        *) binary=${TENSORFOLD_BIN:-"$here/bin/tensorfold-native"} ;;
+    esac
     if [ ! -x "$binary" ]; then
         printf 'Missing TensorFold binary at %s. See the build instructions in README.md.\n' "$binary" >&2
+        exit 1
+    fi
+}
+
+require_tfp6_assets() {
+    if [ -r "$snapshot/tokenizer.json" ] || [ -r "$snapshot/tokenizer/tokenizer.json" ]; then
+        return
+    fi
+    native=$(realpath -- "$binary")
+    assets="$(dirname "$(dirname "$native")")/share/tensorfold/tokenizers/qwen4-ultra"
+    if [ ! -r "$assets/tokenizer.json" ] || [ ! -r "$assets/chat_template.jinja" ]; then
+        printf 'Missing Qwen4 Ultra tokenizer assets at %s. See the TFP6 setup in README.md.\n' "$assets" >&2
         exit 1
     fi
 }
@@ -29,6 +44,7 @@ model_profile() {
     case "$1" in
         Qwen4-35B-A3B-TFQ-Balanced) printf '%s\n' balanced ;;
         Qwen4-35B-A3B-TFQ-Ultra) printf '%s\n' ultra ;;
+        Cyber-Frost-35B-TFQ6-Ultra-4.50bpw) printf '%s\n' tfp6 ;;
         *) return 1 ;;
     esac
 }

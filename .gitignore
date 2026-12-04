@@ -1,4 +1,5 @@
 /bin/
 /lib/
+/share/
 __pycache__/
 *.log
