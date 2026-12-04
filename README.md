@@ -1,59 +1,137 @@
 # Qwen4-35B-A3B TFQ on one DGX Spark
 
-Run the [Balanced](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Balanced) or
-[Ultra](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Ultra) checkpoint with
-TensorFold's native CUDA backend. The recipe uses one GB10, one session,
-port 8888, and a configured context of 1,048,576 tokens.
+Serve **Qwen4-35B-A3B TFQ Balanced or Ultra** with native TensorFold CUDA on
+one standalone 128 GB NVIDIA DGX Spark. The recipe serves one session on
+port **8888** with a configured context of **1,048,576 tokens** shared by
+prompt and response.
 
-## Install the runtime
+## Quick start
 
-Use a Linux aarch64 DGX Spark with the NVIDIA driver, Python 3, and curl.
-Building from source also requires Zig 0.17.0 and the CUDA toolkit. The
-recipe requires the Qwen4 TFQ5 changes in
-[TensorFold CUDA PR #6286](https://github.com/ashhart/TensorFold/pull/6286).
-Run the following from the recipe directory.
+Clone the recipe on the Spark you want to serve from.
 
 ```sh
-src=$(mktemp -d)
-git -C "$src" init -q
-git -C "$src" fetch --depth 1 https://github.com/ashhart/TensorFold.git 7ad72fbdf4c55e6055435d429de1cabf508c9e82
-git -C "$src" checkout --detach FETCH_HEAD
-(cd "$src" && zig build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc)
-mkdir -p bin
-install -m 0755 "$src/zig-out/native/bin/tensorfold-native" bin/tensorfold-native
+git clone https://github.com/aakaash9/qwen4-tfq-spark-recipe.git ~/llm/qwen4-tfq-spark-recipe
+cd ~/llm/qwen4-tfq-spark-recipe
+./start.sh --resolve
 ```
 
-If you already have a compatible binary, set `TENSORFOLD_BIN` to its path.
-The existing GB10 binary used to test the Balanced recipe has SHA-256
-`5421aec2d7da2bf0802cba81f8180217592a98963a3bccfd3752b25308d1160c`.
+`--resolve` prints the API model ID and the snapshot path it would use. It
+works before TensorFold is installed. If you need a compatible binary or
+the model is missing from your cache, follow [First-time setup](#first-time-setup).
 
-## Start
-
-The launcher searches the standard Hugging Face cache and prefers a complete
-Balanced snapshot, then Ultra. It checks the cached main revision first and
-falls back to another complete revision of the same quant. If neither is
-cached, download the one you want with the Hugging Face CLI.
+Once the binary and a complete snapshot are in place, start the server.
 
 ```sh
-hf download aakaashj/Qwen4-35B-A3B-TFQ-Balanced
 ./start.sh
 ```
 
-Use `./start.sh ultra` or `./start.sh balanced` to select a quant explicitly.
-Use `./start.sh --resolve` to show the selected model and snapshot without
-starting a server. The launcher respects `HF_HUB_CACHE` and `HF_HOME`.
-Set `TENSORFOLD_HOST=127.0.0.1` for loopback access.
+The launcher tries Balanced first, then Ultra. To choose explicitly, run
+`./start.sh balanced` or `./start.sh ultra`. The server runs in the foreground.
+Press Ctrl+C in that terminal to stop it or switch models.
+
+## Choose a model
+
+| Profile | Routed experts | Download size | API model ID |
+| --- | ---: | ---: | --- |
+| [Balanced](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Balanced) | 3.5 bits/weight | 43.04 GB | `Qwen4-35B-A3B-TFQ-Balanced` |
+| [Ultra](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Ultra) | 4.5 bits/weight | 47.07 GB | `Qwen4-35B-A3B-TFQ-Ultra` |
+
+Balanced saves about 4 GB of disk space. Ultra uses an extra bit per routed
+expert weight. Both quantize all 40 routed expert layers directly from
+Qwen's BF16 checkpoint and include 20.48 GB of FP8 n-gram tables. Keep those
+eight table files in the snapshot. TensorFold reads the needed rows on
+demand from those files in the cache, which can live on an SSD. The download
+sizes describe disk usage. Unified-memory use also depends on the KV cache
+and runtime buffers.
+[Original Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+
+## First-time setup
+
+Use Linux aarch64 on the Spark with the NVIDIA driver, Python 3, Git, curl
+and `ss` from `iproute2`. The source build also needs Zig **0.17.0** and the
+CUDA 13 toolkit. Install the Hugging Face CLI if you need to fetch a
+checkpoint. [Hugging Face CLI installation](https://huggingface.co/docs/huggingface_hub/guides/cli)
+
+### 1. Set up TensorFold
+
+If you already have a Qwen4 TFQ-capable CUDA build, set
+`export TENSORFOLD_BIN=/path/to/tensorfold-native`. To build the GB10
+executable yourself, run this from the recipe checkout. The source pin
+matches the runtime commit recorded in the CUDA validation results.
+[TensorFold CUDA PR #6286](https://github.com/ashhart/TensorFold/pull/6286)
+· [CUDA test results](https://github.com/aakaash9/TensorFold/blob/8cd68cd2568a45d975b6910ba1a1da4a036007c7/docs/receipts/qwen4-moe-tfq5/cuda.json)
+
+```sh
+tf_src=$(mktemp -d)
+git -C "$tf_src" init -q
+git -C "$tf_src" fetch --depth 1 https://github.com/aakaash9/TensorFold.git \
+  724fab26cedac9150d67d001aa1eefbce6843ca5
+git -C "$tf_src" checkout --detach FETCH_HEAD
+(cd "$tf_src" && zig build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc)
+install -D -m 0755 "$tf_src/zig-out/native/bin/tensorfold-native" bin/tensorfold-native
+```
+
+If your CUDA toolkit is installed elsewhere, point `-Dnvcc` at its compiler.
+The build above installs the text-serving binary. Structured output and
+required tool calls need the matching TensorFold grammar library in
+`lib/` beside the recipe's `bin/`.
+[TensorFold build runbook](https://github.com/ashhart/TensorFold/blob/724fab26cedac9150d67d001aa1eefbce6843ca5/RUNBOOK.md#build-a-server-for-one-gpu)
+
+### 2. Cache the checkpoint
+
+Run the corresponding download command only if the profile you want is
+missing or incomplete in the cache.
+
+```sh
+# Balanced
+hf download aakaashj/Qwen4-35B-A3B-TFQ-Balanced
+
+# Ultra
+hf download aakaashj/Qwen4-35B-A3B-TFQ-Ultra
+```
+
+The launcher reads the Hugging Face Hub cache in place. It uses
+`HF_HUB_CACHE`, then `HF_HOME/hub`, then
+`${XDG_CACHE_HOME:-$HOME/.cache}/huggingface/hub`. It looks for a complete
+cached `main` revision of the chosen quant first and can fall back to another
+complete revision. Use `./start.sh balanced --resolve` or
+`./start.sh ultra --resolve` to check a specific profile before starting it.
+
+## Check the API and chat
+
+From a second terminal on the Spark, check the live model and send a test
+request. For Ultra, use its model ID from the table above.
 
 ```sh
 curl -fsS http://127.0.0.1:8888/health
-./play.sh
+curl -fsS http://127.0.0.1:8888/v1/models
+curl -fsS http://127.0.0.1:8888/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Qwen4-35B-A3B-TFQ-Balanced",
+    "messages": [{"role": "user", "content": "What is 6 multiplied by 7? Reply with just the number."}],
+    "chat_template_kwargs": {"enable_thinking": false},
+    "temperature": 0,
+    "max_tokens": 24
+  }'
 ```
 
-`play.sh` connects to an existing Qwen4 TFQ server. If the port is free, it
-starts its own server and stops that process when you leave the chat. To
-stop a foreground server you started with `start.sh`, press Ctrl+C in that
-terminal.
+For interactive chat from the recipe directory, run `./play.sh`. It uses an
+existing Balanced or Ultra server on port 8888. If the port is free, it
+starts a server for the chat and stops that server when you exit.
 
-The GB10 validation covered short raw and chat completions. The context
-setting is the admitted capacity. Structured output and required tool calls
-require the matching TensorFold grammar library. [TensorFold build runbook](https://github.com/ashhart/TensorFold/blob/7ad72fbdf4c55e6055435d429de1cabf508c9e82/RUNBOOK.md)
+The default OpenAI-compatible base URL for clients on your network is
+`http://<spark-address>:8888/v1`. For access from the Spark only, launch with
+`TENSORFOLD_HOST=127.0.0.1 ./start.sh`. If port 8888 is already in use,
+stop the current listener in its own terminal before switching models.
+
+## Validation
+
+The Balanced recipe resolved the local cache and served short text and chat
+completions on one GB10 with TensorFold 1.3.8, one session and the
+1,048,576-token context setting. The chat request above returned `42`.
+The CUDA PR separately records Ultra generation on one GB10, including an
+11,291-token reply. These tests used shorter prompts than the configured
+context window. The M5 Max implementation is documented in the separate
+Metal PR. [CUDA validation](https://github.com/ashhart/TensorFold/pull/6286)
+· [Metal validation](https://github.com/ashhart/TensorFold/pull/6287)
