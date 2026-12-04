@@ -40,10 +40,34 @@ Balanced saves about 4 GB of disk space. Ultra uses an extra bit per routed
 expert weight. Both quantize all 40 routed expert layers directly from
 Qwen's BF16 checkpoint and include 20.48 GB of FP8 n-gram tables. Keep those
 eight table files in the snapshot. TensorFold reads the needed rows on
-demand from those files in the cache, which can live on an SSD. The download
-sizes describe disk usage. Unified-memory use also depends on the KV cache
-and runtime buffers.
+demand from those files in the cache, which can live on an SSD.
 [Original Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+
+## Unified memory on DGX Spark
+
+Estimated TensorFold allocation budget for **one session at 1,048,576
+tokens**, in GiB. The estimates use the checkpoint tensor sizes and the
+pinned CUDA runtime's allocation plan.
+
+| Profile | Text weights | BF16 KV and attention index | Recurrent state and working buffers | Engine total | With up to 8 GiB prompt cache |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Balanced | 17.60 | 23.125 | 1.13 | **41.85** | **49.85** |
+| Ultra | 21.35 | 23.125 | 1.13 | **45.60** | **53.60** |
+
+TensorFold allocates the full session KV buffer at startup. Both profiles
+use 20 GiB for keys and values and 3.125 GiB for the attention index across
+the 10 indexed-attention layers. The 30 linear-attention layers use fixed
+recurrent state. The separate prompt cache grows as TensorFold saves
+prefixes and defaults to the smaller of 8 GiB or 10% of the available
+engine budget.
+[KV layout](https://github.com/aakaash9/TensorFold/blob/724fab26cedac9150d67d001aa1eefbce6843ca5/zig/src/families/qwen4/state_layout.zig)
+· [CUDA allocation plan](https://github.com/aakaash9/TensorFold/blob/724fab26cedac9150d67d001aa1eefbce6843ca5/zig/src/families/qwen4/native_admission.zig)
+· [Prompt-cache sizing](https://github.com/aakaash9/TensorFold/blob/724fab26cedac9150d67d001aa1eefbce6843ca5/zig/src/families/qwen4/native_host.zig)
+
+Allow additional headroom for Linux, the CUDA driver, and other processes.
+The file-backed n-gram tables can also warm the reclaimable Linux page
+cache as requests run. Actual system-wide peak usage depends on the
+workload and cache state.
 
 ## First-time setup
 
