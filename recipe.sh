@@ -16,10 +16,33 @@ require_binary() {
         tfp6) binary=${TENSORFOLD_TFP6_BIN:-${TENSORFOLD_BIN:-"$here/bin/tensorfold-native-tfp6"}} ;;
         *) binary=${TENSORFOLD_BIN:-"$here/bin/tensorfold-native"} ;;
     esac
+    if [ "${TENSORFOLD_STOCK:-0}" != 1 ] && [ -z "${TENSORFOLD_BIN+x}" ]; then
+        case "$1" in
+            balanced)
+                case "${TF_Q4_FILL_ROWS:-16}" in
+                    16) [ ! -x "$here/bin/tensorfold-native-tuned" ] || binary="$here/bin/tensorfold-native-tuned" ;;
+                    32|64) binary="$here/bin/tensorfold-native-prefill" ;;
+                    *) printf 'TF_Q4_FILL_ROWS accepts 16, 32 or 64 for Balanced.\n' >&2; exit 2 ;;
+                esac ;;
+            ultra)
+                [ ! -x "$here/bin/tensorfold-native-tuned" ] || binary="$here/bin/tensorfold-native-tuned" ;;
+        esac
+    fi
     if [ ! -x "$binary" ]; then
         printf 'Missing TensorFold binary at %s. See the build instructions in README.md.\n' "$binary" >&2
         exit 1
     fi
+    case "$binary" in
+        "$here/bin/tensorfold-native-tuned"|"$here/bin/tensorfold-native-prefill")
+            export TF_Q4_STOCK_EXPERT_PRECISION="${TF_Q4_STOCK_EXPERT_PRECISION:-1}"
+            export TF_Q4_BF16_TILE="${TF_Q4_BF16_TILE:-8}"
+            export TF_Q4_PREFILL_LAST_HEAD="${TF_Q4_PREFILL_LAST_HEAD:-1}"
+            export TF_Q4_BF16_SPLIT_SMALL="${TF_Q4_BF16_SPLIT_SMALL:-1}"
+            export TF_Q4_BF16_SPLIT_MEDIUM="${TF_Q4_BF16_SPLIT_MEDIUM:-1}"
+            export TF_Q4_WARP_ROUTER="${TF_Q4_WARP_ROUTER:-1}"
+            export TF_Q4_PACK_PROJECTIONS="${TF_Q4_PACK_PROJECTIONS:-1}"
+            export TF_Q4_BF16_SPLIT_PROMPT="${TF_Q4_BF16_SPLIT_PROMPT:-1}" ;;
+    esac
 }
 
 require_tfp6_assets() {

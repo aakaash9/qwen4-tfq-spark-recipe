@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 . "$here/recipe.sh"
 profile=${TENSORFOLD_MODEL:-auto}
 case "${1:-}" in
@@ -22,8 +22,8 @@ case "${1:-}" in
         exit 0 ;;
 esac
 
-require_binary "$profile"
 resolve_model "$profile"
+require_binary "$(model_profile "$model")"
 if port_in_use; then
     printf 'Port 8888 is already in use. Use ./play.sh to connect to a running Qwen4 TFQ server.\n' >&2
     exit 1
@@ -35,6 +35,7 @@ else
     set -- --chat-template "$snapshot/tokenizer-compat/chat_template.jinja" "$@"
 fi
 
+export QWEN4_TFQ_RECIPE_ROOT="$here"
 exec "$binary" serve "$snapshot" \
     --name "$model" --host "${TENSORFOLD_HOST:-0.0.0.0}" --port 8888 \
     --context 1048576 --parallel 1 --no-update-check "$@"

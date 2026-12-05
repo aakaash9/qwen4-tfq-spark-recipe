@@ -1,0 +1,812 @@
+--- a/zig/kernels/cuda/qwen4_moe_route.cuh
++++ b/zig/kernels/cuda/qwen4_moe_route.cuh
+@@ -87,3 +87,49 @@
+ #undef Q4_CONTROL
+ #undef Q4_ROUTE_ARGS
+ #undef Q4_MIX_ARGS
++
++// A sortable BF16 key preserves numeric ordering, the stock NaN priority and
++// the lower-index tie break (including the two sign encodings of zero).
++__device__ __forceinline__ unsigned q4_router_key(unsigned bits, unsigned expert) {
++    const unsigned magnitude = bits & 0x7fff;
++    const unsigned key = magnitude > 0x7f80 ? 0xffff :
++                         magnitude == 0 ? 0x8000 :
++                         bits & 0x8000 ? bits ^ 0xffff : bits ^ 0x8000;
++    return (key << 8) | (255 - expert);
++}
++
++extern "C" __global__ void __launch_bounds__(32) q4_route_warp(
++        const __nv_bfloat16* logits, int* picks, __nv_bfloat16* weights) {
++    const int lane = threadIdx.x;
++    const int row = blockIdx.x;
++    logits += row * q4_expert_count;
++    unsigned keys[8];
++    #pragma unroll
++    for (int index = 0; index < 8; ++index) {
++        const int expert = lane + index * 32;
++        keys[index] = q4_router_key(__bfloat16_as_ushort(logits[expert]), expert);
++    }
++    int ids[q4_top];
++    #pragma unroll
++    for (int j = 0; j < q4_top; ++j) {
++        unsigned local = 0;
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) local = max(local, keys[i]);
++        const unsigned winner = __reduce_max_sync(0xffffffffu, local);
++        ids[j] = 255 - (winner & 255);
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) if (keys[i] == winner) keys[i] = 0;
++    }
++    if (lane != 0) return;
++    float values[q4_top];
++    const float hi = __bfloat162float(logits[ids[0]]);
++    float sum = 0.0f;
++    for (int j = 0; j < q4_top; ++j) {
++        values[j] = expf(__bfloat162float(logits[ids[j]]) - hi);
++        sum += values[j];
++    }
++    for (int j = 0; j < q4_top; ++j) {
++        picks[row * q4_top + j] = ids[j];
++        weights[row * q4_top + j] = __float2bfloat16(values[j] / sum);
++    }
++}
+--- a/zig/kernels/cuda/qwen4_projection.cu
++++ b/zig/kernels/cuda/qwen4_projection.cu
+@@ -42,3 +42,110 @@
+ TF_WO_KERNEL(tf_qwen4_projection_bad_repeat, 2)
+ TF_WO_KERNEL(tf_qwen4_projection_bad_tail, 3)
+ TF_WO_KERNEL(tf_qwen4_projection_bad_sums, 4)
++
++// Each lane reuses its two BF16 weights across prompt rows. The two FMAs,
++// five shuffle adds and serial group accumulation match tf_wo_run.
++template<int Rows>
++__device__ __forceinline__ void tf_qwen4_bf16_tile(const unsigned short* x,
++    const unsigned char* weights, unsigned short* out, TfWeightOnly p) {
++    const int first_row = blockIdx.y * Rows;
++    const int lane = threadIdx.x & 31;
++    const int col = blockIdx.x * 4 + (threadIdx.x >> 5);
++    if (col >= p.n) return;
++    const auto* w = reinterpret_cast<const unsigned short*>(weights) + (TF_INDEX)col * p.k;
++    float totals[Rows] = {};
++    for (int first = 0; first < p.k; first += 64) {
++        const int k = first + lane;
++        const float w0 = tf_wo_bf(w[k]);
++        const float w1 = tf_wo_bf(w[k + 32]);
++        #pragma unroll
++        for (int r = 0; r < Rows; ++r) {
++            const int row = first_row + r;
++            if (row < p.rows) {
++                const auto* act = x + (TF_INDEX)row * p.k;
++                float partial = __fmaf_rn(tf_wo_bf(act[k]), w0, 0.0f);
++                partial = __fmaf_rn(tf_wo_bf(act[k + 32]), w1, partial);
++                #pragma unroll
++                for (int offset = 16; offset > 0; offset >>= 1)
++                    partial += __shfl_xor_sync(0xffffffffu, partial, offset);
++                totals[r] += partial;
++            }
++        }
++    }
++    if (lane != 0) return;
++    #pragma unroll
++    for (int r = 0; r < Rows; ++r) {
++        const int row = first_row + r;
++        if (row < p.rows) out[(TF_INDEX)row * p.n + col] = tf_wo_round(totals[r]);
++    }
++}
++
++#define TF_Q4_BF16_TILE(ROWS) \
++extern "C" __global__ void __launch_bounds__(128) tf_qwen4_bf16_##ROWS( \
++    const unsigned short* x, const unsigned char* w, const unsigned char*, \
++    const unsigned char*, unsigned short* out, TfWeightOnly p, int) { \
++    tf_qwen4_bf16_tile<ROWS>(x, w, out, p); \
++}
++TF_Q4_BF16_TILE(1)
++TF_Q4_BF16_TILE(2)
++TF_Q4_BF16_TILE(4)
++TF_Q4_BF16_TILE(8)
++TF_Q4_BF16_TILE(16)
++
++// Form the same 64-element group sums as tf_wo_run, then add those groups
++// in ascending K order. Splitting the work across warps does not reorder a sum.
++__device__ __forceinline__ float q4_bf16_group(
++        const unsigned short* x, const unsigned short* w, int group) {
++    const int at = group * 64 + (threadIdx.x & 31);
++    float sum = __fmaf_rn(tf_wo_bf(x[at]), tf_wo_bf(w[at]), 0.0f);
++    sum = __fmaf_rn(tf_wo_bf(x[at + 32]), tf_wo_bf(w[at + 32]), sum);
++    #pragma unroll
++    for (int bit = 16; bit > 0; bit >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, bit);
++    return sum;
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_qwen4_bf16_split_groups(
++        const unsigned short* x, const unsigned short* w, float* groups_out, int k) {
++    const int col = blockIdx.x;
++    const int row = blockIdx.z;
++    const int groups = k / 64;
++    const int group = blockIdx.y * 4 + threadIdx.x / 32;
++    if (group >= groups) return;
++    float sum = q4_bf16_group(x + (TF_INDEX)row * k, w + (TF_INDEX)col * k, group);
++    if ((threadIdx.x & 31) == 0) groups_out[(row * gridDim.x + col) * groups + group] = sum;
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_qwen4_bf16_split_combine(
++        const float* groups_in, unsigned short* out, int groups) {
++    __shared__ float ordered[128];
++    const int flat = blockIdx.y * gridDim.x + blockIdx.x;
++    const int i = threadIdx.x;
++    if (i < groups) ordered[i] = groups_in[flat * groups + i];
++    __syncthreads();
++    if (i == 0) {
++        float sum = 0.0f;
++        for (int group = 0; group < groups; ++group) sum += ordered[group];
++        out[flat] = tf_wo_round(sum);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_qwen4_bf16_column_groups(
++        const unsigned short* x, const unsigned short* w, unsigned short* out, int k) {
++    __shared__ float ordered[128];
++    const int col = blockIdx.x;
++    const int warp = threadIdx.x / 32;
++    const int lane = threadIdx.x & 31;
++    const int groups = k / 64;
++    x += (TF_INDEX)blockIdx.y * k;
++    w += (TF_INDEX)col * k;
++    for (int group = warp; group < groups; group += 4) {
++        float sum = q4_bf16_group(x, w, group);
++        if (lane == 0) ordered[group] = sum;
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        float sum = 0.0f;
++        for (int group = 0; group < groups; ++group) sum += ordered[group];
++        out[(TF_INDEX)blockIdx.y * gridDim.x + col] = tf_wo_round(sum);
++    }
++}
+--- a/zig/kernels/cuda/tfq5_moe.cuh
++++ b/zig/kernels/cuda/tfq5_moe.cuh
+@@ -80,16 +80,16 @@
+ }
+ 
+ // Fused MoE gate+up (independent gate_rate_x2, up_rate_x2) -> inv-FWHT -> sv -> SwiGLU -> act_out.
+-extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_gu_swiglu(
++__device__ __forceinline__ void tfq5m_gate_up(
+     const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
+     const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
+     const uint16_t* __restrict__ lut_f16, const void* __restrict__ x,
+     const int32_t* __restrict__ picks, void* __restrict__ act_out,
+     uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
+     uint32_t pick_stride, uint32_t x_stride, uint32_t act_mode,
+-    float param0, float param1, uint32_t flags
++    float param0, float param1, uint32_t flags,
++    uint32_t br, uint32_t slot_flat
+ ) {
+-    uint32_t br = blockIdx.x, slot_flat = blockIdx.y;
+     uint32_t row = slot_flat / top_k, s = slot_flat - row * top_k;
+     int32_t eid = picks[static_cast<uint64_t>(row) * pick_stride + s];
+     if (eid < 0 || static_cast<uint32_t>(eid) >= experts) return;
+@@ -168,18 +168,43 @@
+         );
+         tfq5_store4_y(act_out, static_cast<uint64_t>(slot_flat) * inter + col, va, act_f32);
+     }
++}
++
++extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_gu_swiglu(
++    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
++    const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
++    const uint16_t* __restrict__ lut_f16, const void* __restrict__ x,
++    const int32_t* __restrict__ picks, void* __restrict__ act_out,
++    uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
++    uint32_t pick_stride, uint32_t x_stride, uint32_t act_mode,
++    float param0, float param1, uint32_t flags
++) {
++    tfq5m_gate_up(words, scales, su_sv, metas, lut_f16, x, picks, act_out, dims, inter, experts, top_k, pick_stride, x_stride, act_mode, param0, param1, flags, blockIdx.x, blockIdx.y);
++}
++
++extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_gu_swiglu_ordered(
++    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
++    const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
++    const uint16_t* __restrict__ lut_f16, const void* __restrict__ x,
++    const int32_t* __restrict__ picks, void* __restrict__ act_out,
++    uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
++    uint32_t pick_stride, uint32_t x_stride, uint32_t act_mode,
++    float param0, float param1, uint32_t flags,
++    const uint32_t* order
++) {
++    tfq5m_gate_up(words, scales, su_sv, metas, lut_f16, x, picks, act_out, dims, inter, experts, top_k, pick_stride, x_stride, act_mode, param0, param1, flags, blockIdx.y, order[blockIdx.x]);
+ }
+ 
+ // Fused MoE down (independent down_rate_x2) -> inv-FWHT -> sv -> ey[row, slot, dims]; zeros non-owned slots.
+-extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_down(
++__device__ __forceinline__ void tfq5m_down(
+     const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
+     const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
+     const uint16_t* __restrict__ lut_f16, const void* __restrict__ act_in,
+     const int32_t* __restrict__ picks, void* __restrict__ ey,
+     uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
+-    uint32_t pick_stride, uint32_t out_slot_stride, uint32_t flags
++    uint32_t pick_stride, uint32_t out_slot_stride, uint32_t flags,
++    uint32_t br, uint32_t slot_flat
+ ) {
+-    uint32_t br = blockIdx.x, slot_flat = blockIdx.y;
+     uint32_t row = slot_flat / top_k, s = slot_flat - row * top_k;
+     int32_t eid = picks[static_cast<uint64_t>(row) * pick_stride + s];
+     uint32_t tid = threadIdx.x;
+@@ -240,6 +265,29 @@
+     }
+ }
+ 
++extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_down(
++    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
++    const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
++    const uint16_t* __restrict__ lut_f16, const void* __restrict__ act_in,
++    const int32_t* __restrict__ picks, void* __restrict__ ey,
++    uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
++    uint32_t pick_stride, uint32_t out_slot_stride, uint32_t flags
++) {
++    tfq5m_down(words, scales, su_sv, metas, lut_f16, act_in, picks, ey, dims, inter, experts, top_k, pick_stride, out_slot_stride, flags, blockIdx.x, blockIdx.y);
++}
++
++extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_down_ordered(
++    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
++    const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
++    const uint16_t* __restrict__ lut_f16, const void* __restrict__ act_in,
++    const int32_t* __restrict__ picks, void* __restrict__ ey,
++    uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
++    uint32_t pick_stride, uint32_t out_slot_stride, uint32_t flags,
++    const uint32_t* order
++) {
++    tfq5m_down(words, scales, su_sv, metas, lut_f16, act_in, picks, ey, dims, inter, experts, top_k, pick_stride, out_slot_stride, flags, blockIdx.y, order[blockIdx.x]);
++}
++
+ // Remaps global routed expert ids into [0, count) for EP-in-TP ranks, setting non-owned ids to -1.
+ extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_own_picks(
+     const int32_t* __restrict__ picks_in, int32_t* __restrict__ picks_out,
+@@ -251,3 +299,32 @@
+     picks_out[i] = (id >= static_cast<int32_t>(first) && id < static_cast<int32_t>(first + count))
+         ? (id - static_cast<int32_t>(first)) : -1;
+ }
++
++
++// Plan block order only. A slot retains its original activation/output address.
++extern "C" __global__ __launch_bounds__(128) void tf_tfq5_moe_order_slots(
++        const int32_t* picks, uint32_t* order, uint32_t slots,
++        uint32_t stride, uint32_t top_k, uint32_t experts) {
++    __shared__ unsigned keys[128];
++    const unsigned lane = threadIdx.x;
++    unsigned key = ~0u;
++    if (lane < slots) {
++        const int id = picks[(lane / top_k) * stride + lane % top_k];
++        const unsigned expert = id >= 0 && static_cast<unsigned>(id) < experts ? id : experts;
++        key = (expert << 8) | lane;
++    }
++    keys[lane] = key;
++    __syncthreads();
++    for (unsigned span = 2; span <= 128; span <<= 1) {
++        for (unsigned step = span >> 1; step != 0; step >>= 1) {
++            const unsigned a = keys[lane];
++            const unsigned b = keys[lane ^ step];
++            const bool take_min = ((lane & span) == 0) == ((lane & step) == 0);
++            const unsigned item = take_min ? min(a, b) : max(a, b);
++            __syncthreads();
++            keys[lane] = item;
++            __syncthreads();
++        }
++    }
++    if (lane < slots) order[lane] = keys[lane] & 255u;
++}
+--- a/zig/src/core/weight_only_cuda_impl.zig
++++ b/zig/src/core/weight_only_cuda_impl.zig
+@@ -21,6 +21,22 @@
+             module: cuda.Module,
+             fns: [names.len]cuda.Function = undefined,
+             controls: bool,
++            bf16_decode: ?cuda.Function = null,
++            bf16_tile: ?cuda.Function = null,
++            bf16_tile_rows: usize = 1,
++            pub fn setBf16Decode(k: *Kernels) !void {
++                k.bf16_decode = try k.module.function("tf_qwen4_bf16_1");
++            }
++            pub fn setBf16Tile(k: *Kernels, rows: u8) !void {
++                k.bf16_tile = try k.module.function(switch (rows) {
++                    2 => "tf_qwen4_bf16_2",
++                    4 => "tf_qwen4_bf16_4",
++                    8 => "tf_qwen4_bf16_8",
++                    16 => "tf_qwen4_bf16_16",
++                    else => return error.WeightOnlyTile,
++                });
++                k.bf16_tile_rows = rows;
++            }
+             pub fn load(d: *const cuda.Driver, image: []const u8, controls: bool) !Kernels {
+                 var out: Kernels = .{ .module = try cuda.Module.load(d, image), .controls = controls };
+                 errdefer out.module.unload();
+@@ -51,8 +67,19 @@
+                 for (ranges) |v| args.add(@as(u64, @intCast(v.address)));
+                 args.add(p);
+                 args.add(repetition);
+-                try cuda.launch.launch(k.fns[@backingInt(control)], .{
+-                    .grid = .{ .x = @intCast((@as(usize, @intCast(p.n)) + 3) / 4), .y = @intCast(p.rows) },
++                var fn_handle = k.fns[@backingInt(control)];
++                var tile_rows: usize = 1;
++                if (control == .production and p.format == .bf16 and @mod(p.k, 64) == 0 and ranges[1].address % 2 == 0) {
++                    if (p.rows == 1) {
++                        fn_handle = k.bf16_decode orelse fn_handle;
++                    } else if (k.bf16_tile) |tiled| {
++                        fn_handle = tiled;
++                        tile_rows = k.bf16_tile_rows;
++                    }
++                }
++                const rows: usize = @intCast(p.rows);
++                try cuda.launch.launch(fn_handle, .{
++                    .grid = .{ .x = @intCast((@as(usize, @intCast(p.n)) + 3) / 4), .y = @intCast((rows + tile_rows - 1) / tile_rows) },
+                     .block = .{ .x = 128 },
+                 }, stream, &args);
+             }
+--- a/zig/src/cuda/tfq5_moe.zig
++++ b/zig/src/cuda/tfq5_moe.zig
+@@ -307,8 +307,22 @@
+ }
+ 
+ /// Caller-owned activation storage, in elements of the declared staging precision.
+-pub const ActScratch = struct { ptr: u64, elements: usize, fp32: bool };
++pub const SlotOrderKernels = struct {
++    plan: @import("module.zig").Function,
++    gate_up: @import("module.zig").Function,
++    down: @import("module.zig").Function,
+ 
++    pub fn load(k: *const base.Kernels) !SlotOrderKernels {
++        return .{
++            .plan = try k.mod.function("tf_tfq5_moe_order_slots"),
++            .gate_up = try k.mod.function("tf_tfq5_moe_gu_swiglu_ordered"),
++            .down = try k.mod.function("tf_tfq5_moe_down_ordered"),
++        };
++    }
++};
++pub const SlotOrder = struct { kernels: SlotOrderKernels, ptr: u64, elements: usize };
++pub const ActScratch = struct { ptr: u64, elements: usize, fp32: bool, order: ?SlotOrder = null };
++
+ pub fn launchMoeWithScratch(
+     k: *const base.Kernels,
+     stream: Stream,
+@@ -346,6 +360,19 @@
+         const p_off = picks + done * @as(usize, pick_stride) * 4;
+         const ey_off = ey + done * @as(usize, out_slot_stride) * l.dims * out_elem;
+         const slots: u32 = @intCast(take * top_k);
++        const ordered = if (scratch.order) |order| blk: {
++            if (slots > 128 or slots > order.elements or l.experts > 256 or pick_stride < top_k or
++                order.ptr == 0 or order.ptr % 4 != 0) return error.InvalidTfq5Geometry;
++            var args: launch_.Args = .{};
++            args.add(p_off);
++            args.add(order.ptr);
++            args.add(slots);
++            args.add(pick_stride);
++            args.add(top_k);
++            args.add(l.experts);
++            try launch_.launch(order.kernels.plan, .{ .grid = .{}, .block = .{ .x = 128 } }, stream, &args);
++            break :blk order;
++        } else null;
+         {
+             var a: launch_.Args = .{};
+             a.add(l.words);
+@@ -366,7 +393,12 @@
+             a.add(param0);
+             a.add(param1);
+             a.add(flags);
+-            try launch_.launch(k.moe_gu, .{ .grid = .{ .x = l.inter >> 7, .y = slots }, .block = .{ .x = 256 } }, stream, &a);
++            if (ordered) |order| {
++                a.add(order.ptr);
++                try launch_.launch(order.kernels.gate_up, .{ .grid = .{ .x = slots, .y = l.inter >> 7 }, .block = .{ .x = 256 } }, stream, &a);
++            } else {
++                try launch_.launch(k.moe_gu, .{ .grid = .{ .x = l.inter >> 7, .y = slots }, .block = .{ .x = 256 } }, stream, &a);
++            }
+         }
+         {
+             var a: launch_.Args = .{};
+@@ -385,7 +417,12 @@
+             a.add(pick_stride);
+             a.add(out_slot_stride);
+             a.add(flags);
+-            try launch_.launch(k.moe_down, .{ .grid = .{ .x = l.dims >> 7, .y = slots }, .block = .{ .x = 256 } }, stream, &a);
++            if (ordered) |order| {
++                a.add(order.ptr);
++                try launch_.launch(order.kernels.down, .{ .grid = .{ .x = slots, .y = l.dims >> 7 }, .block = .{ .x = 256 } }, stream, &a);
++            } else {
++                try launch_.launch(k.moe_down, .{ .grid = .{ .x = l.dims >> 7, .y = slots }, .block = .{ .x = 256 } }, stream, &a);
++            }
+         }
+         done += take;
+     }
+--- a/zig/src/families/qwen4/cuda_experts.zig
++++ b/zig/src/families/qwen4/cuda_experts.zig
+@@ -8,6 +8,8 @@
+         tables: T.UploadedTables,
+         kernels: T.Kernels,
+         route: C.Function,
++        route_lanes: u32,
++        order: ?T.moe_rt.SlotOrderKernels = null,
+         mix: C.Function,
+         layers: std.ArrayList(T.OwnedMoeLayer) = .empty,
+         pub fn load(a: std.mem.Allocator, io: std.Io, dir: []const u8, g: anytype, _: usize, problem: *@import("config.zig").Problem) !Self {
+@@ -17,7 +19,20 @@
+             errdefer tables.deinit();
+             var kernels = try T.Kernels.load(d);
+             errdefer kernels.unload();
+-            var out: Self = .{ .a = a, .tables = tables, .kernels = kernels, .route = try g.activation.?.module.function("q4_route"), .mix = try g.activation.?.module.function("q4_mix") };
++            const route_env = std.c.getenv("TF_Q4_WARP_ROUTER");
++            const warp_route = if (route_env) |value| std.mem.eql(u8, std.mem.span(value), "1") else false;
++            const route_symbol = if (warp_route) "q4_route_warp" else "q4_route";
++            var out: Self = .{
++                .a = a,
++                .tables = tables,
++                .kernels = kernels,
++                .route = try g.activation.?.module.function(route_symbol),
++                .route_lanes = if (warp_route) 32 else 1,
++                .mix = try g.activation.?.module.function("q4_mix"),
++            };
++            if (std.c.getenv("TF_Q4_ORDER_EXPERTS")) |value| {
++                if (std.mem.eql(u8, std.mem.span(value), "1")) out.order = try T.moe_rt.SlotOrderKernels.load(&out.kernels);
++            }
+             errdefer out.dropLayers();
+             try out.layers.ensureTotalCapacity(a, g.c.layers);
+             for (0..g.c.layers) |i| {
+@@ -39,14 +54,20 @@
+         fn ptr(t: anytype) !u64 {
+             return t.buffer.at(t.offset);
+         }
+-        pub fn forward(s: *Self, g: anytype, layer: usize, x: anytype, logits: anytype, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, acts: anytype, expert_out: anytype, y: anytype) !void {
++        pub fn forward(s: *Self, g: anytype, layer: usize, x: anytype, logits: anytype, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, acts: anytype, expert_out: anytype, y: anytype, order: ?T.moe_rt.SlotOrder) !void {
+             const stream = g.backend.stream;
+             var args: C.Args = .{};
+             inline for (.{ logits, picks, weights }) |t| args.add(try ptr(t));
+-            try C.launch.launch(s.route, .{ .grid = .{ .x = @intCast(x.rows) }, .block = .{ .x = 1 } }, stream, &args);
++            try C.launch.launch(s.route, .{ .grid = .{ .x = @intCast(x.rows) }, .block = .{ .x = s.route_lanes } }, stream, &args);
+             const top: u32 = @intCast(g.c.top_k);
+-            // Match the graph's BF16 SwiGLU boundary using the same scratch tensor as Metal.
+-            try T.moe_rt.launchMoeWithScratch(&s.kernels, stream, s.layers.items[layer].layer, try ptr(x), x.width, try ptr(picks), top, try ptr(expert_out), top, x.rows, top, .swiglu_plain, 0, 0, false, false, .{ .ptr = try ptr(acts), .elements = (try acts.bytes()) / 2, .fp32 = false });
++            // The reference build kept the fused SwiGLU activations in FP32 through the down projection.
++            const fp32 = acts.kind == .f32;
++            try T.moe_rt.launchMoeWithScratch(&s.kernels, stream, s.layers.items[layer].layer, try ptr(x), x.width, try ptr(picks), top, try ptr(expert_out), top, x.rows, top, .swiglu_plain, 0, 0, false, false, .{
++                .ptr = try ptr(acts),
++                .elements = (try acts.bytes()) / acts.kind.bytes(),
++                .fp32 = fp32,
++                .order = order,
++            });
+             var mix: C.Args = .{};
+             inline for (.{ expert_out, weights, shared, shared_gate, y }) |t| mix.add(try ptr(t));
+             mix.add(@as(u32, @intCast(x.width)));
+--- a/zig/src/families/qwen4/cuda_gpu.zig
++++ b/zig/src/families/qwen4/cuda_gpu.zig
+@@ -32,6 +32,10 @@
+         attention: ?Attention = null,
+         lexical: ?Ple = null,
+         rope: ?C.DeviceBuffer = null,
++        narrow_split: ?struct { groups: C.Function, combine: C.Function } = null,
++        medium_split: ?C.Function = null,
++        prompt_split: bool = false,
++        expert_act_f32: bool = false,
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, images: Images, rounding: core.hc_pointwise.Rounding) !Self {
+             try b.enter();
+@@ -40,6 +44,21 @@
+             var out: Self = .{ .backend = b, .c = c, .rounding = rounding };
+             errdefer out.drop();
+             out.projection = try Projection.Kernels.load(b.driver, images.projection, false);
++            if (std.c.getenv("TF_Q4_BF16_DECODE")) |value| {
++                if (std.mem.eql(u8, std.mem.span(value), "1")) try out.projection.?.setBf16Decode();
++            }
++            if (std.c.getenv("TF_Q4_BF16_TILE")) |value| {
++                const rows = try std.fmt.parseInt(u8, std.mem.span(value), 10);
++                try out.projection.?.setBf16Tile(rows);
++            }
++            out.expert_act_f32 = envOn("TF_Q4_STOCK_EXPERT_PRECISION");
++            out.prompt_split = envOn("TF_Q4_BF16_SPLIT_PROMPT");
++            const projection_module = out.projection.?.module;
++            if (envOn("TF_Q4_BF16_SPLIT_SMALL")) out.narrow_split = .{
++                .groups = try projection_module.function("tf_qwen4_bf16_split_groups"),
++                .combine = try projection_module.function("tf_qwen4_bf16_split_combine"),
++            };
++            if (envOn("TF_Q4_BF16_SPLIT_MEDIUM")) out.medium_split = try projection_module.function("tf_qwen4_bf16_column_groups");
+             out.activation = try Activation.Kernels.load(b.driver, images.hc_scalar, false);
+             out.pointwise = try Pointwise.Kernels.load(b.driver, images.hc_scalar, false);
+             out.hc = try Hc.load(b.driver, images.hc, .{ .hidden = c.hidden, .streams = c.streams });
+@@ -62,14 +81,33 @@
+             if (c.ple_count > 0) out.lexical = try Ple.load(b.driver, images.ple, c);
+             return out;
+         }
++        fn envOn(name: [:0]const u8) bool {
++            return if (std.c.getenv(name)) |value| std.mem.eql(u8, std.mem.span(value), "1") else false;
++        }
+         pub fn loadExperts(g: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, rows: usize, p: *cfg.Problem) !void {
+             if (Routed == void) return error.Qwen4RoutedLayer;
+             g.experts = try Routed.load(a, io, dir, g, rows, p);
+         }
++        pub fn expertActivationKind(g: *const Self) @import("arena.zig").Kind {
++            return if (g.expert_act_f32) .f32 else .bf16;
++        }
+         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
+             if (Routed == void) return error.Qwen4RoutedLayer;
+-            try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
++            try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y, null);
+         }
++        pub fn wantsExpertOrder(g: *const Self) bool {
++            if (Routed == void) return false;
++            return if (g.experts) |experts| experts.order != null else false;
++        }
++        pub fn expertsForwardOrdered(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor, order: Tensor) !void {
++            if (Routed == void) return error.Qwen4RoutedLayer;
++            const experts = &g.experts.?;
++            try experts.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y, .{
++                .kernels = experts.order orelse return error.Qwen4RoutedLayer,
++                .ptr = try order.buffer.at(order.offset),
++                .elements = try order.bytes() / 4,
++            });
++        }
+         fn drop(g: *Self) void {
+             if (Routed != void) if (g.experts) |*e| e.deinit();
+             inline for (.{ "lexical", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.module.unload();
+@@ -103,6 +141,52 @@
+             p.rows = @intCast(x.rows);
+             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+             try g.projection.?.encode(g.backend.stream, p, try view(Projection.View, &x), raw(Projection.View, &w.weight), raw(Projection.View, &w.scales), raw(Projection.View, &w.biases), try view(Projection.View, &y));
++        }
++        /// The two split paths use the stock group and accumulation order on single-row BF16 shapes.
++        pub fn projectSplit(g: *Self, scratch: *Scratch, w: Model.Matrix, x: Tensor, y: Tensor) !bool {
++            if (g.narrow_split == null and g.medium_split == null) return false;
++            const p = w.params;
++            if (x.rows == 0 or x.rows != y.rows or x.rows > 16 or (x.rows > 1 and !g.prompt_split) or
++                p.format != .bf16 or p.k < 1024 or p.k > 8192 or @mod(p.k, 64) != 0) return false;
++            const rows: u32 = @intCast(x.rows);
++            if (p.n < 1 or p.n > 256 or y.width != p.n) return false;
++            const width: u32 = @intCast(p.n);
++            const groups: u32 = @intCast(@divExact(p.k, 64));
++            const input = try g.range(x.buffer, x.offset, try x.bytes());
++            const weights = try g.range(w.weight, 0, w.weight.len);
++            const output = try g.range(y.buffer, y.offset, try y.bytes());
++            var shape = p;
++            shape.rows = @intCast(rows);
++            try core.weight_only.buffers(shape, input, weights, .{ .address = 0, .len = 0 }, .{ .address = 0, .len = 0 }, output);
++            if (weights.address % 2 != 0) return false;
++            const stream = g.backend.stream;
++            if (width <= 32) {
++                const fns = g.narrow_split orelse return false;
++                const mark = scratch.used;
++                defer scratch.rewind(mark) catch unreachable;
++                const partials = try scratch.take(rows, width * groups, .f32);
++                const partial_ptr = try partials.buffer.at(partials.offset);
++                var args: C.Args = .{};
++                args.add(@as(u64, @intCast(input.address)));
++                args.add(@as(u64, @intCast(weights.address)));
++                args.add(partial_ptr);
++                args.add(p.k);
++                try C.launch.launch(fns.groups, .{ .grid = .{ .x = width, .y = (groups + 3) / 4, .z = rows }, .block = .{ .x = 128 } }, stream, &args);
++                args = .{};
++                args.add(partial_ptr);
++                args.add(@as(u64, @intCast(output.address)));
++                args.add(groups);
++                try C.launch.launch(fns.combine, .{ .grid = .{ .x = width, .y = rows }, .block = .{ .x = 128 } }, stream, &args);
++            } else {
++                const function = g.medium_split orelse return false;
++                var args: C.Args = .{};
++                args.add(@as(u64, @intCast(input.address)));
++                args.add(@as(u64, @intCast(weights.address)));
++                args.add(@as(u64, @intCast(output.address)));
++                args.add(p.k);
++                try C.launch.launch(function, .{ .grid = .{ .x = width, .y = rows }, .block = .{ .x = 128 } }, stream, &args);
++            }
++            return true;
+         }
+         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
+             if (!n.prepared) return error.Qwen4NormNotPrepared;
+--- a/zig/src/families/qwen4/cuda_storage.zig
++++ b/zig/src/families/qwen4/cuda_storage.zig
+@@ -1,4 +1,6 @@
+ //! Weight placement over one CUDA driver and the same stream that owns this engine's inference commands.
++const std = @import("std");
++
+ pub fn Backend(comptime cuda: type) type {
+     return struct {
+         const Self = @This();
+@@ -34,6 +36,23 @@
+             if (n == 0) return;
+             try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(try to.at(to_offset), try from.at(from_offset), n, self.stream.handle), "qwen4 state copy");
+         }
++        /// Copy a packed projection into its column range in the wider Q/K/V input.
++        pub fn copyProjectionRows(self: *Self, to: Buffer, to_offset: usize, to_pitch: usize, from: Buffer, from_offset: usize, width: usize, rows: usize) !bool {
++            try self.enter();
++            if (self.stream.d != self.driver or to.d != self.driver or from.d != self.driver) return error.Qwen4DeviceContext;
++            if (rows == 0 or width == 0 or width > to_pitch) return error.Qwen4StateRange;
++            const to_size = try std.math.add(usize, try std.math.mul(usize, rows - 1, to_pitch), width);
++            const from_size = try std.math.mul(usize, rows, width);
++            if (to_offset > to.len or to_size > to.len - to_offset or from_offset > from.len or from_size > from.len - from_offset) return error.Qwen4StateRange;
++            const src = try from.at(from_offset);
++            const dst = try to.at(to_offset);
++            if (if (src <= dst) dst - src < from_size else src - dst < to_size) return error.Qwen4ProjectionAlias;
++            const copy2d: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = width, .dst = dst, .dst_pitch = to_pitch, .width = width, .height = rows };
++            const status = self.driver.api.cuMemcpy2DAsync_v2(&copy2d, self.stream.handle);
++            if (status == 1) return false; // CUDA_ERROR_INVALID_VALUE on an unsupported pitch.
++            try self.driver.check(status, "qwen4 projection row copy");
++            return true;
++        }
+         pub fn upload(self: *Self, bytes: []const u8) !Buffer {
+             try self.enter();
+             if (self.stream.d != self.driver) return error.Qwen4DeviceContext;
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -28,6 +28,9 @@
+         weights: Placed = undefined,
+         model: Model = undefined,
+         gpu: G = undefined,
++        prefill_last_head: bool,
++        pack_lexical_uploads: bool,
++        pack_projection_copies: bool,
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+         scratch: Scratch = undefined,
+         plan: admission.Plan = undefined,
+@@ -38,7 +41,14 @@
+             // A supplied backend may not transfer pending work into a new engine's cold teardown path.
+             try b.drain();
+             const e = try a.create(Self);
+-            e.* = .{ .a = a, .backend = b, .o = o };
++            e.* = .{
++                .a = a,
++                .backend = b,
++                .o = o,
++                .prefill_last_head = G.kind == .cuda and enabled("TF_Q4_PREFILL_LAST_HEAD"),
++                .pack_lexical_uploads = G.kind == .cuda and enabled("TF_Q4_PACK_LEXICAL_UPLOADS"),
++                .pack_projection_copies = G.kind == .cuda and enabled("TF_Q4_PACK_PROJECTIONS"),
++            };
+             errdefer {
+                 e.drop();
+                 a.destroy(e);
+@@ -135,6 +145,9 @@
+             for (e.slots) |*slot| if (&slot.state == state and slot.leased) return slot;
+             return error.Qwen4ForeignStream;
+         }
++        fn enabled(name: [:0]const u8) bool {
++            return if (std.c.getenv(name)) |value| std.mem.eql(u8, std.mem.span(value), "1") else false;
++        }
+         /// The callback queues draws of all verification rows before scratch can serve another shared round.
+         pub fn forward(e: *Self, items: []const Segment, after: anytype, p: *cfg.Problem) !void {
+             if (!e.healthy()) return error.Qwen4EngineFailed;
+@@ -167,12 +180,24 @@
+             }
+             try e.scratch.rewind(0);
+             try batch.begin();
+-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace };
++            // A prompt cut keeps the last logits for cache/resume. No draw consumes the interior rows.
++            const last_head_only = @TypeOf(after) == NoDraw and items.len == 1 and e.prefill_last_head and e.trace == null;
++            var ops: @import("gpu_ops.zig").Ops(G) = .{
++                .gpu = &e.gpu,
++                .model = &e.model,
++                .scratch = &e.scratch,
++                .host = e.a,
++                .problem = p,
++                .trace = e.trace,
++                .last_head_only = last_head_only,
++                .pack_lexical_uploads = e.pack_lexical_uploads,
++                .pack_projection_copies = e.pack_projection_copies,
++            };
+             const logits = try graph.forward(&ops, geometry, &batch, tokens);
+             off = 0;
+             for (items) |item| {
+                 const slot = try e.own(item.state);
+-                const row = off + item.tokens.len - 1;
++                const row = if (last_head_only) 0 else off + item.tokens.len - 1;
+                 try e.backend.copy(slot.last, 0, logits.buffer, logits.offset + row * e.c.vocab * 2, e.plan.last_logits);
+                 off += item.tokens.len;
+             }
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -17,6 +17,9 @@
+         problem: *cfg.Problem,
+         hidden: ?Tensor = null,
+         layer_mark: usize = 0,
++        last_head_only: bool = false,
++        pack_lexical_uploads: bool = false,
++        pack_projection_copies: bool = false,
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+         trace_layer: ?usize = null,
+         trace_scope: []const u8 = "",
+@@ -38,6 +41,7 @@
+         pub fn project(o: *Self, matrix: Model.Matrix, x: Tensor) !Tensor {
+             if (x.width != matrix.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
+             const y = try o.take(x.rows, @intCast(matrix.params.n));
++            if (@hasDecl(G, "projectSplit") and try o.gpu.projectSplit(o.scratch, matrix, x, y)) return y;
+             try o.gpu.project(matrix, x, y);
+             return y;
+         }
+@@ -137,7 +141,13 @@
+             var col: usize = 0;
+             for (matrices) |m| {
+                 const y = try o.project(m, x);
+-                for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
++                const packed_copy = if (@hasDecl(B, "copyProjectionRows") and o.pack_projection_copies and x.rows > 1)
++                    try o.scratch.backend.copyProjectionRows(out.buffer, out.offset + col * 2, width * 2, y.buffer, y.offset, y.width * 2, x.rows)
++                else
++                    false;
++                if (!packed_copy) {
++                    for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
++                }
+                 col += y.width;
+                 try o.scratch.rewind(mark);
+             }
+@@ -233,18 +243,32 @@
+             @memset(tail, @intCast(c.ple_eos));
+             const kept = @min(tail.len, history.len);
+             @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
+-            const row = try o.host.alloc(u16, width);
+-            defer o.host.free(row);
+-            for (tokens, 0..) |token, r| {
+-                try w.policy.step(tail, token, ids);
+-                for (ids, 0..) |id, j| {
+-                    try o.model.weights.lookup(w.table, id, row, o.problem);
+-                    try o.scratch.backend.write(embedding.buffer, embedding.offset + ((r + offset) * c.ple_dim + j * width) * 2, std.mem.sliceAsBytes(row));
++            if (o.pack_lexical_uploads) {
++                const packed_rows = try o.host.alloc(u16, tokens.len * c.ple_dim);
++                defer o.host.free(packed_rows);
++                for (tokens, 0..) |token, r| {
++                    try w.policy.step(tail, token, ids);
++                    for (ids, 0..) |id, j| {
++                        const start = r * c.ple_dim + j * width;
++                        try o.model.weights.lookup(w.table, id, packed_rows[start..][0..width], o.problem);
++                    }
+                 }
++                try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(packed_rows));
++            } else {
++                const row = try o.host.alloc(u16, width);
++                defer o.host.free(row);
++                for (tokens, 0..) |token, r| {
++                    try w.policy.step(tail, token, ids);
++                    for (ids, 0..) |id, j| {
++                        try o.model.weights.lookup(w.table, id, row, o.problem);
++                        try o.scratch.backend.write(embedding.buffer, embedding.offset + ((r + offset) * c.ple_dim + j * width) * 2, std.mem.sliceAsBytes(row));
++                    }
++                }
+             }
+         }
+         pub fn head(o: *Self, x: Tensor) !Tensor {
+-            const y = try o.project(o.model.head, x);
++            const rows = if (o.last_head_only) try x.subRows(x.rows - 1, 1) else x;
++            const y = try o.project(o.model.head, rows);
+             try o.note(null, "", "head", y);
+             return y;
+         }
+@@ -260,14 +284,20 @@
+             const picks = try o.scratch.take(x.rows, top, .i32);
+             const weights = try o.take(x.rows, top);
+             const expert_out = try o.take(x.rows, top * x.width);
+-            const acts = try o.take(x.rows, top * o.model.c.intermediate);
++            const act_kind: arena_.Kind = if (@hasDecl(G, "expertActivationKind")) o.gpu.expertActivationKind() else .bf16;
++            const acts = try o.scratch.take(x.rows, top * o.model.c.intermediate, act_kind);
+             const moe = @import("moe_quant.zig");
+             try moe.geometry(o.model.c);
+             try moe.shape(x, x.rows, o.model.c.hidden, .bf16);
+             try moe.shape(logits, x.rows, moe.experts, .bf16);
+             try moe.shape(shared_gate, x.rows, 1, .bf16);
+             try moe.shape(shared, x.rows, x.width, .bf16);
+-            try o.gpu.expertsForward(layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
++            if (@hasDecl(G, "wantsExpertOrder") and x.rows >= 8 and x.rows <= 16 and o.gpu.wantsExpertOrder()) {
++                const order = try o.scratch.take(1, x.rows * top, .i32);
++                try o.gpu.expertsForwardOrdered(layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y, order);
++            } else {
++                try o.gpu.expertsForward(layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
++            }
+             return y;
+         }
+         /// Every boundary writes the persistent residual in place before temporary ranges can be reused.
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -119,6 +119,13 @@
+             if (o.keep) |n| h.store.most = @intCast(n);
+             var facts = h.adapter.facts();
+             facts.copy_drafts = o.drafts;
++            if (E.Gpu.kind == .cuda and o.drafts) {
++                if (std.c.getenv("TF_Q4_FIRST_COPY_ROWS")) |raw| {
++                    const rows = try std.fmt.parseInt(u32, std.mem.span(raw), 10);
++                    if (rows < 2 or rows > e.o.window) return error.Qwen4CopyWindow;
++                    facts.first_copy_rows = rows;
++                }
++            }
+             h.config = try L.Config.init(a, facts, @intCast(e.o.window), @intCast(e.o.window - 1));
+             h.config_ready = true;
+             h.clock = .{ .io = io };

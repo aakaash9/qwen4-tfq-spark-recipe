@@ -29,7 +29,7 @@ Once the binary and a complete snapshot are in place, start the server.
 The default launcher tries TFP5 Balanced first, then TFP5 Ultra. Choose
 explicitly with `./start.sh balanced`, `./start.sh ultra`, or
 `./start.sh --tfp6` for Cyber-Frost Ultra. The server runs in the
-foreground. Press Ctrl+C in that terminal to stop it or switch models.
+foreground. Press Ctrl+C there, or run `./stop.sh` from a second terminal.
 
 ## Choose a model
 
@@ -82,20 +82,28 @@ checkpoint. [Hugging Face CLI installation](https://huggingface.co/docs/huggingf
 ### TFP5 runtime
 
 If you already have a Qwen4 TFQ-capable CUDA build, set
-`export TENSORFOLD_BIN=/path/to/tensorfold-native`. To build the GB10
-executable yourself, run this from the recipe checkout. The source pin
-matches the runtime commit recorded in the CUDA validation results.
+`export TENSORFOLD_BIN=/path/to/tensorfold-native`. To build the tuned GB10
+runtime, run this from the recipe checkout. The recipe includes the
+[GB10 CUDA tuning patch](patches/gb10-cuda-tuning.patch) and the
+[separate wider-prefill patch](patches/wider-prefill.patch).
 [TensorFold CUDA PR #6286](https://github.com/ashhart/TensorFold/pull/6286)
 · [CUDA test results](https://github.com/aakaash9/TensorFold/blob/8cd68cd2568a45d975b6910ba1a1da4a036007c7/docs/receipts/qwen4-moe-tfq5/cuda.json)
 
 ```sh
+recipe_dir=$PWD
 tf_src=$(mktemp -d)
 git -C "$tf_src" init -q
 git -C "$tf_src" fetch --depth 1 https://github.com/aakaash9/TensorFold.git \
   724fab26cedac9150d67d001aa1eefbce6843ca5
 git -C "$tf_src" checkout --detach FETCH_HEAD
+git -C "$tf_src" apply "$recipe_dir/patches/gb10-cuda-tuning.patch"
 (cd "$tf_src" && zig build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc)
-install -D -m 0755 "$tf_src/zig-out/native/bin/tensorfold-native" bin/tensorfold-native
+install -D -m 0755 "$tf_src/zig-out/native/bin/tensorfold-native" bin/tensorfold-native-tuned
+
+# Optional 32- or 64-row Balanced prefill build
+git -C "$tf_src" apply "$recipe_dir/patches/wider-prefill.patch"
+(cd "$tf_src" && zig build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc)
+install -D -m 0755 "$tf_src/zig-out/native/bin/tensorfold-native" bin/tensorfold-native-prefill
 ```
 
 If your CUDA toolkit is installed elsewhere, point `-Dnvcc` at its compiler.
@@ -103,6 +111,15 @@ The build above installs the text-serving binary. Structured output and
 required tool calls need the matching TensorFold grammar library in
 `lib/` beside the recipe's `bin/`.
 [TensorFold build runbook](https://github.com/ashhart/TensorFold/blob/724fab26cedac9150d67d001aa1eefbce6843ca5/RUNBOOK.md#build-a-server-for-one-gpu)
+
+The launcher selects the tuned binary for Balanced and Ultra when installed.
+It applies the tested BF16 projection, router and FP32 expert settings.
+The tuned build uses 16-row prefill by default. On Balanced, use
+`TF_Q4_FILL_ROWS=64 ./start.sh balanced` for the measured wider path.
+`TF_Q4_FILL_ROWS=32` selects the intermediate width with the same prefill
+binary. An installed `bin/tensorfold-native` remains the fallback. Select it
+explicitly with `TENSORFOLD_STOCK=1`, or set `TENSORFOLD_BIN` to a compatible
+binary you built separately.
 
 ### TFP5 checkpoints
 
@@ -181,7 +198,8 @@ curl -fsS http://127.0.0.1:8888/v1/chat/completions \
   }'
 ```
 
-For interactive chat from the recipe directory, run `./play.sh` or
+Run `./stop.sh` from a second terminal on the Spark to stop the server
+started by this recipe. For interactive chat, run `./play.sh` or
 `./play.sh --tfp6`. It connects to a matching server on port 8888. If the
 port is free, it starts a server for the chat and stops it when you exit.
 
@@ -201,6 +219,16 @@ context window. The M5 Max implementation is documented in the separate
 Metal PR. [CUDA validation](https://github.com/ashhart/TensorFold/pull/6286)
 · [Metal validation](https://github.com/ashhart/TensorFold/pull/6287)
 
+On one DGX Spark, the 16-row tuned runtime increased median cold prefill around
+1K tokens from **53.16 to 121.90 tok/s** for Balanced and from **52.08 to
+115.56 tok/s** for Ultra. Median decode rose from **19.34 to 26.26 tok/s**
+for Balanced and **18.08 to 24.73 tok/s** for Ultra. The compared replies
+matched the original runtime.
+
+In the separate Balanced width test, the 2,875-token cold prompt went from
+**123.1 tok/s** at 16 rows to **143.8 tok/s** at 64 rows. All six compared
+short replies matched, as did a 6,447-token held-out retrieval. Both builds
+used BF16 KV and one session at a configured 1,048,576 tokens.
 
 Cyber-Frost TFP6 Ultra passed health, model discovery, text completion,
 and repeated chat on one GB10 with the pinned TFP6 CUDA stack, one session,
