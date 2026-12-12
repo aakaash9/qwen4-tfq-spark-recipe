@@ -6,8 +6,8 @@ url=http://127.0.0.1:8888
 
 require_profile() {
     case "$1" in
-        auto|balanced|ultra|tfp6) ;;
-        *) printf 'Choose auto, balanced, ultra, or tfp6 for TENSORFOLD_MODEL.\n' >&2; exit 2 ;;
+        auto|balanced|ultra|exl3|tfp6) ;;
+        *) printf 'Choose auto, balanced, ultra, exl3, or tfp6 for TENSORFOLD_MODEL.\n' >&2; exit 2 ;;
     esac
 }
 
@@ -16,6 +16,20 @@ require_binary() {
         tfp6) binary=${TENSORFOLD_TFP6_BIN:-${TENSORFOLD_BIN:-"$here/bin/tensorfold-native-tfp6"}} ;;
         *) binary=${TENSORFOLD_BIN:-"$here/bin/tensorfold-native"} ;;
     esac
+    if [ "$1" = exl3 ]; then
+        export TF_QWEN4_CUDA_EXL3=1
+    fi
+    fast="$here/bin/tensorfold-native-768"
+    if [ "$1" != tfp6 ] && [ -x "$fast" ] && [ -z "${TENSORFOLD_BIN+x}" ] &&
+       [ "${TENSORFOLD_STOCK:-0}" != 1 ] && [ -z "${TF_Q4_FILL_ROWS+x}" ]; then
+        binary=$fast
+        export TF_QWEN4_FAST_PROJ=1 TF_QWEN4_CUDA_PREFILL_ROWS=768
+        case "$1" in
+            exl3) export TF_QWEN4_CUDA_EXL3_ITEMS=16 ;;
+            *) export TF_QWEN4_CUDA_GROUPED_EXPERTS=2 ;;
+        esac
+        return
+    fi
     if [ "${TENSORFOLD_STOCK:-0}" != 1 ] && [ -z "${TENSORFOLD_BIN+x}" ]; then
         case "$1" in
             balanced)
@@ -66,6 +80,7 @@ resolve_model() {
 model_profile() {
     case "$1" in
         Qwen4-35B-A3B-TFQ-Balanced) printf '%s\n' balanced ;;
+        Qwen4-35B-A3B-EXL3-5.05bpw) printf '%s\n' exl3 ;;
         Qwen4-35B-A3B-TFQ-Ultra) printf '%s\n' ultra ;;
         Cyber-Frost-35B-TFQ6-Ultra-4.50bpw) printf '%s\n' tfp6 ;;
         *) return 1 ;;

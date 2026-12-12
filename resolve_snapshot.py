@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 MODEL_NAMES = {
+    "exl3": "Qwen4-35B-A3B-EXL3-5.05bpw",
     "balanced": "Qwen4-35B-A3B-TFQ-Balanced",
     "ultra": "Qwen4-35B-A3B-TFQ-Ultra",
     "tfp6": "Cyber-Frost-35B-TFQ6-Ultra-4.50bpw",
@@ -68,6 +69,8 @@ def main(hub, profile):
     for choice, model in zip(profiles, names):
         repo = hub / f"models--aakaashj--{model}"
         required = TFP6_REQUIRED if choice == "tfp6" else TFP5_REQUIRED
+        if choice == "exl3":
+            required = ("config.json", "tokenizer.json", "ngram_embedding.safetensors")
         for snapshot in snapshots(repo):
             if complete(snapshot, required):
                 print(snapshot)

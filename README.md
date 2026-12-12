@@ -1,10 +1,12 @@
-# Qwen4-35B-A3B TFQ on one DGX Spark
+# Qwen4-35B-A3B TFQ and EXL3 on one DGX Spark
 
-Serve Qwen4-35B-A3B TFQ Balanced or Ultra, or Cyber-Frost-35B TFP6 Ultra,
+Serve Qwen4-35B-A3B TFQ Balanced, TFQ Ultra, EXL3 5.05 bpw or Cyber-Frost-35B TFP6 Ultra
 with native TensorFold CUDA on one standalone 128 GB NVIDIA DGX Spark.
-The recipe serves one session on
+The default build uses 768-row prefill. It serves one session on
 port **8888** with a configured context of **1,048,576 tokens** shared by
 prompt and response.
+
+[Build](#first-time-setup) · [Benchmarks](#benchmarks) · [Stock fallback](#stock-fallback) · [Memory](#unified-memory-on-dgx-spark)
 
 ## Quick start
 
@@ -20,14 +22,14 @@ cd ~/llm/qwen4-tfq-spark-recipe
 works before TensorFold is installed. If you need a compatible binary or
 the model is missing from your cache, follow [First-time setup](#first-time-setup).
 
-Once the binary and a complete snapshot are in place, start the server.
+Once the [runtime and checkpoint](#first-time-setup) are in place, start the server.
 
 ```sh
 ./start.sh
 ```
 
 The default launcher tries TFP5 Balanced first, then TFP5 Ultra. Choose
-explicitly with `./start.sh balanced`, `./start.sh ultra`, or
+explicitly with `./start.sh balanced`, `./start.sh ultra`, `./start.sh exl3`, or
 `./start.sh --tfp6` for Cyber-Frost Ultra. The server runs in the
 foreground. Press Ctrl+C there, or run `./stop.sh` from a second terminal.
 
@@ -37,6 +39,7 @@ foreground. Press Ctrl+C there, or run `./stop.sh` from a second terminal.
 | --- | --- | ---: | ---: | --- |
 | [Balanced](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Balanced) | TFP5 | 3.5 bits/weight | 43.04 GB | `Qwen4-35B-A3B-TFQ-Balanced` |
 | [Ultra](https://huggingface.co/aakaashj/Qwen4-35B-A3B-TFQ-Ultra) | TFP5 | 4.5 bits/weight | 47.07 GB | `Qwen4-35B-A3B-TFQ-Ultra` |
+| [EXL3](https://huggingface.co/aakaashj/Qwen4-35B-A3B-EXL3-5.05bpw) | EXL3 | 5.05 bpw profile | ~47.2 GB | `Qwen4-35B-A3B-EXL3-5.05bpw` |
 | Cyber-Frost Ultra | TFP6 | 4.5 bits/weight | 67.36 GB | `Cyber-Frost-35B-TFQ6-Ultra-4.50bpw` |
 
 Balanced and Ultra use Qwen's BF16 checkpoint and include 20.48 GB of
@@ -46,11 +49,47 @@ tables. TensorFold reads the needed n-gram rows from the cached files.
 [Original Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 · [Cyber-Frost BF16 checkpoint](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B)
 
+## Benchmarks
+
+### Current 768-row build
+
+One DGX Spark (GB10), native Qwen4 CUDA, one session, MTP enabled, 1,048,576-token
+capacity. Each number is the mean of three uncached 1,568-token prompts with
+128 greedy output tokens each. Both builds include the recipe optimizations.
+
+| Checkpoint | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Balanced | 1,015.38 | 35.24 |
+| Ultra | 981.56 | 33.36 |
+
+The update from `f41581a4` to [`dd459922`](https://github.com/ashhart/TensorFold/commit/dd4599222deaafc8ce086b5e2ca0d7a9b7b907c4)
+kept throughput within 0.4% of the previous 768-row build. All ten output
+token hashes matched, including a 1,547-token retrieval and a cached replay
+on each checkpoint. These runs tested short prompts at 1M capacity.
+EXL3 was measured separately on the earlier prototype below.
+
+### Earlier stock versus prototype comparison
+
+The optional TensorFold build (`cd3d6842`) tested wider prompt windows,
+batched projections, and grouped expert dispatch on one DGX Spark. Against upstream `f41581a4`,
+the prototype produced the following results. The speedups cover the entire
+prototype and are specific to this comparison.
+
+| Checkpoint | Short/medium prefill, baseline → prototype | Speedup | 64K prompt, baseline → prototype |
+| --- | ---: | ---: | ---: |
+| Qwen4 TFQ Balanced | 71.9 → 1,080.9 tok/s | 15.0× | 904 → 62 s |
+| Qwen4 EXL3 5.05 bpw | 180.2 → 1,923.2 tok/s | 10.7× | 381 → 36 s |
+
+The short/medium benchmark used roughly 742- and 3,001-token prompts with
+one session at 1,048,576-token capacity. Requests reused zero prompt-cache
+tokens. Repeated prompts could read table pages already cached by the OS.
+
 ## Unified memory on DGX Spark
 
 Estimated TensorFold allocation budget for the two TFP5 profiles with
-**one session at 1,048,576 tokens**, in GiB. The estimates use the checkpoint
-tensor sizes and the pinned CUDA runtime's allocation plan.
+**one session at 1,048,576 tokens**, in GiB. These estimates use the earlier 16-row CUDA allocation plan linked below.
+The 768-row build can use additional projection buffers and packed weights.
+Treat these figures as a baseline, not a peak memory measurement.
 
 | Profile | Text weights | BF16 KV and attention index | Recurrent state and working buffers | Engine total | With up to 8 GiB prompt cache |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -79,7 +118,90 @@ and `ss` from `iproute2`. The source build also needs Zig **0.17.0** and the
 CUDA 13 toolkit. Install the Hugging Face CLI if you need to fetch a
 checkpoint. [Hugging Face CLI installation](https://huggingface.co/docs/huggingface_hub/guides/cli)
 
-### TFP5 runtime
+### Build the 768-row and stock runtimes
+
+Run this block from the recipe root on a DGX Spark with Zig 0.17.0 and
+CUDA 13.0. It builds the unmodified TensorFold commit first, then applies
+[the 768-row patch](patches/qwen4-768.patch) to the same source. Only the
+executables are installed. The temporary checkout is removed on exit.
+Back up any custom binaries with these names before installing.
+
+```sh
+(
+  set -eu
+  recipe_dir=$PWD
+  src=$(mktemp -d)
+  trap 'rm -rf -- "$src"' EXIT
+  git -C "$src" init -q
+  git -C "$src" fetch --depth 1 https://github.com/ashhart/TensorFold.git \
+    dd4599222deaafc8ce086b5e2ca0d7a9b7b907c4
+  git -C "$src" checkout --detach FETCH_HEAD
+  cd "$src"
+  git apply --check "$recipe_dir/patches/qwen4-768.patch"
+  zig build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc
+  install -Dm755 zig-out/native/bin/tensorfold-native "$recipe_dir/bin/tensorfold-native"
+  git apply "$recipe_dir/patches/qwen4-768.patch"
+  zig build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc
+  install -Dm755 zig-out/native/bin/tensorfold-native "$recipe_dir/bin/tensorfold-native-768"
+)
+```
+
+With the 768-row binary installed, the launcher enables fast projections
+and grouped TFQ5 experts for Balanced and Ultra. EXL3 uses 16-pair groups
+and disables drafts. Selecting EXL3 opts in to TensorFold's CUDA EXL3 path,
+which still has an upstream reference-logit parity warning. TFP6 uses its
+[separate runtime](#cyber-frost-tfp6-runtime).
+
+These commands install the text server. Structured output and required
+tool calls also need the matching `libtfgrammar.so` in `lib/` alongside
+`bin/`. If the toolkit is elsewhere, change both `-Dnvcc` paths.
+
+### Stock fallback
+
+Stop the running server before switching. With both binaries installed,
+use the unpatched build for one launch without changing the checkpoint or context.
+
+```sh
+./stop.sh --check
+./stop.sh
+TENSORFOLD_STOCK=1 ./start.sh balanced
+```
+
+Substitute `ultra` or `exl3` as needed. Stop the server and run
+`./start.sh balanced` to return to 768 rows. Unset `TENSORFOLD_BIN` and
+`TF_Q4_FILL_ROWS` first if you previously set overrides. An explicit
+`TENSORFOLD_BIN` takes precedence over automatic binary selection.
+
+### Qwen4 checkpoints
+
+Run the corresponding download command only if the profile you want is
+missing or incomplete in the cache.
+
+```sh
+# Balanced
+hf download aakaashj/Qwen4-35B-A3B-TFQ-Balanced
+
+# Ultra
+hf download aakaashj/Qwen4-35B-A3B-TFQ-Ultra
+
+# EXL3
+hf download aakaashj/Qwen4-35B-A3B-EXL3-5.05bpw
+```
+
+The launcher reads the Hugging Face Hub cache in place. It uses
+`HF_HUB_CACHE`, then `HF_HOME/hub`, then
+`${XDG_CACHE_HOME:-$HOME/.cache}/huggingface/hub`. It looks for a complete
+cached `main` revision of the chosen quant first and can fall back to another
+complete revision. Use `./start.sh balanced --resolve` or
+`./start.sh ultra --resolve` to check a specific profile before starting it.
+
+<details>
+<summary>Legacy 16-, 32- and 64-row builds for TFQ</summary>
+
+Use a separate checkout for these older patches. Skip this section for the
+768-row build.
+
+
 
 If you already have a Qwen4 TFQ-capable CUDA build, set
 `export TENSORFOLD_BIN=/path/to/tensorfold-native`. To build the tuned GB10
@@ -112,7 +234,7 @@ required tool calls need the matching TensorFold grammar library in
 `lib/` beside the recipe's `bin/`.
 [TensorFold build runbook](https://github.com/ashhart/TensorFold/blob/724fab26cedac9150d67d001aa1eefbce6843ca5/RUNBOOK.md#build-a-server-for-one-gpu)
 
-The launcher selects the tuned binary for Balanced and Ultra when installed.
+If the 768-row binary is absent, the launcher prefers the legacy tuned binary over stock for Balanced and Ultra.
 It applies the tested BF16 projection, router and FP32 expert settings.
 The tuned build uses 16-row prefill by default. On Balanced, use
 `TF_Q4_FILL_ROWS=64 ./start.sh balanced` for the measured wider path.
@@ -121,25 +243,7 @@ binary. An installed `bin/tensorfold-native` remains the fallback. Select it
 explicitly with `TENSORFOLD_STOCK=1`, or set `TENSORFOLD_BIN` to a compatible
 binary you built separately.
 
-### TFP5 checkpoints
-
-Run the corresponding download command only if the profile you want is
-missing or incomplete in the cache.
-
-```sh
-# Balanced
-hf download aakaashj/Qwen4-35B-A3B-TFQ-Balanced
-
-# Ultra
-hf download aakaashj/Qwen4-35B-A3B-TFQ-Ultra
-```
-
-The launcher reads the Hugging Face Hub cache in place. It uses
-`HF_HUB_CACHE`, then `HF_HOME/hub`, then
-`${XDG_CACHE_HOME:-$HOME/.cache}/huggingface/hub`. It looks for a complete
-cached `main` revision of the chosen quant first and can fall back to another
-complete revision. Use `./start.sh balanced --resolve` or
-`./start.sh ultra --resolve` to check a specific profile before starting it.
+</details>
 
 ### Cyber-Frost TFP6 runtime
 
@@ -208,7 +312,7 @@ The default OpenAI-compatible base URL for clients on your network is
 `TENSORFOLD_HOST=127.0.0.1 ./start.sh`. If port 8888 is already in use,
 stop the current listener in its own terminal before switching models.
 
-## Validation
+## Earlier validation
 
 The Balanced recipe resolved the local cache and served short text and chat
 completions on one GB10 with TensorFold 1.3.8, one session and the

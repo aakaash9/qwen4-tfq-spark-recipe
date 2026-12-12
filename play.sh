@@ -5,7 +5,7 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/recipe.sh"
 profile=${TENSORFOLD_MODEL:-auto}
 case "${1:-}" in
-    auto|balanced|ultra|tfp6) profile=$1; shift ;;
+    auto|balanced|ultra|exl3|tfp6) profile=$1; shift ;;
     --tfp6) profile=tfp6; shift ;;
 esac
 require_profile "$profile"
